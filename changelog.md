@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixes a dashboard bug
+
+A user with two roles, one that gave them access to all pages and assets and another that granted editor-level access to a specific
+site was unable to see other team members on the dashboard detail page for that specific site. The new `havePageRuleForSite` method
+will allow users who have permission to view all pages to view dashboard information for all sites.
+
+## 2.1.0
+
+### Update to latest graphql-server and add telemetry
+
+- `@txstate-mws/graphql-server` is updated from 3.2.0 to 3.5.0, and `fastify-txstate` 4.4.1 or later is now a direct dependency.
+- Each run of a scheduled job is now the root of its own trace, so the job's queries and outgoing calls are traced.
+- Errors in background work are now reported to telemetry with `recordError`. Before, they were only written to the console. This covers page reindexing and scheduled publishes (both include the page id), rescheduling a recurring publish, the `onEvent` handler for publish and unpublish events, and automatic training site creation.
+- Many mutations used to catch unexpected errors, write them to the console, and throw a generic message such as "An unknown error occurred while...". Those wrappers are removed, so the original error now reaches graphql-server.
+
 ### Dynamic areas
 
 Page and component templates can now declare `dynamicAreas` alongside `areas`. Each key in `dynamicAreas` is an area name prefix, and its value is the list of component templates allowed in any area whose name starts with that prefix. This lets a template accept areas whose names are only known at edit time. Things to know:
@@ -14,6 +29,10 @@ Page and component templates can now declare `dynamicAreas` alongside `areas`. E
 - `templateRegistry.getArea(templateKey, areaName)` returns the area configuration that applies to an area name, using the rule above.
 - `templateRegistry.addAvailableComponent` accepts a `dynamicAreas` prefix as the area.
 
+## 2.0.9
+
+- When a user saves a page that another user has already updated, the dialog now shows a clearer error message.
+- Duplicating a page whose name ends in a number no longer throws an error when the next consecutive number is already in use.
 
 ## 2.0.8
 
