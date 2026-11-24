@@ -25,6 +25,19 @@ export abstract class DosGatoService<ObjType, RedactedType = ObjType> extends Au
     return false
   }
 
+  /**
+   * True when the current user has a page rule that covers the given site.
+   *
+   * authInfo.pageSiteIds is undefined when the user has a page rule that is not limited to a
+   * site, which means "all sites". The anonymous and render logins also have a page rule like
+   * that, but they have no user record and must not be treated as having access to every site.
+   */
+  protected havePageRuleForSite (siteId: string) {
+    if (!this.ctx.authInfo.user) return false
+    const ids = this.ctx.authInfo.pageSiteIds
+    return ids == null || ids.includes(siteId)
+  }
+
   protected havePagePerm (page: Page, grant: keyof PageRuleGrants) {
     for (const r of this.ctx.authInfo.pageRules) {
       if (r.grants[grant] && PageRuleService.applies(r, page, page.resolvedPathWithoutSitename)) return true

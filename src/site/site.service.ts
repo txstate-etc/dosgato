@@ -260,7 +260,7 @@ export class SiteService extends DosGatoService<Site> {
   mayViewDashboard (site: Site) {
     if (this.mayViewForEdit(site)) return true
     if (this.ctx.authInfo.ownedOrManagedSiteIds?.includes(site.id)) return true
-    if (this.ctx.authInfo.pageSiteIds?.includes(site.id)) return true
+    if (this.havePageRuleForSite(site.id)) return true
     return false
   }
 
