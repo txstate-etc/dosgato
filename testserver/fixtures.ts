@@ -148,10 +148,11 @@ export async function fixtures () {
     db.insert('INSERT INTO pagetrees (name, siteId, type) VALUES (?,?,?)', ['dashboard-test-sandbox', dashboardTest, 'sandbox'])
   ])
 
-  const [pagetemplate1, pagetemplate2, pagetemplate3, datatemplate1, datatemplate2, articleTemplate, linkTemplate] = await Promise.all([
+  const [pagetemplate1, pagetemplate2, pagetemplate3, pagetemplate5, datatemplate1, datatemplate2, articleTemplate, linkTemplate] = await Promise.all([
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyp1']),
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyp2']),
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyp3']),
+    db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyp5']),
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyd1']),
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['keyd2']),
     db.getval<number>('SELECT id FROM templates WHERE `key` = ?', ['articledatakey']),
@@ -291,6 +292,8 @@ export async function fixtures () {
     db.insert('INSERT INTO sites_managers (siteId, userId) VALUES (?,?)', [dashboardTest, dbManager1]),
     db.insert('INSERT INTO sites_managers (siteId, userId) VALUES (?,?)', [dashboardTest, dbManager2]),
     db.insert('INSERT INTO pagetrees_templates (pagetreeId, templateId) VALUES (?,?)', [pagetree1, pagetemplate1!]),
+    // for the "generate" Customize Bar test page, /site1/generate
+    db.insert('INSERT INTO pagetrees_templates (pagetreeId, templateId) VALUES (?,?)', [pagetree1, pagetemplate5!]),
     db.insert('INSERT INTO pagetrees_templates (pagetreeId, templateId) VALUES (?,?)', [pagetree2, pagetemplate3!]),
     db.insert('INSERT INTO pagetrees_templates (pagetreeId, templateId) VALUES (?,?)', [pagetree3sandbox, pagetemplate2!]),
     db.insert('INSERT INTO pagetrees_templates (pagetreeId, templateId) VALUES (?,?)', [pagetree3, pagetemplate1!]),
@@ -947,6 +950,11 @@ export async function fixtures () {
   }
 
   await createPage('pagewithasset', nanoid(10), pagetree1, site1pagetree1Root, 4, pageDataWithAsset, indexes)
+
+  // "generate" Customize Bar test page: its section area starts empty. ed02 (site1-editor) can edit it.
+  // Keep this after the other page fixtures: tests in dosgato-admin navigate by page id, so inserting
+  // a page earlier shifts the ids they depend on.
+  await createPage('generate', nanoid(10), pagetree1, site1pagetree1Root, 5, { templateKey: 'keyp5', savedAtVersion: getSavedAtVersion(), title: 'Generate Sections', areas: { section: [] } }, [{ name: 'template', values: ['keyp5'] }])
 
   console.info('finished fixtures()')
 }

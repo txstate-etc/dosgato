@@ -79,6 +79,20 @@ export const PageTemplate4: APIPageTemplate = {
   getFulltext: (data: any) => [data.title]
 }
 
+// its section area is rendered by dosgato-render's test keyp5 with default HTML, max: 1 and the
+// "generate" Customize Bar: the admin creates the gensection without opening its dialog
+export const PageTemplate5: APIPageTemplate = {
+  type: 'page',
+  templateKey: 'keyp5',
+  name: 'pagetemplate5',
+  areas: {
+    section: ['gensection']
+  },
+  migrations: [],
+  getLinks: (data: any) => [],
+  getFulltext: (data: any) => [data.title]
+}
+
 export const LinkComponent: APIComponentTemplate = {
   type: 'component',
   templateKey: 'keyc1',
@@ -138,6 +152,21 @@ export const OwnBarComponent: APIComponentTemplate = {
   migrations: [],
   getLinks: (data: any) => [],
   getFulltext: (data: any) => [data.text]
+}
+
+// accepts the minimal data the admin sends when generating it from a Customize Bar (templateKey
+// plus the random id), so it is created without its dialog ever opening. It has an inner area
+// because that is the reason to generate a component instead of rendering default HTML.
+export const GenerateSectionComponent: APIComponentTemplate = {
+  type: 'component',
+  templateKey: 'gensection',
+  name: 'Generated Section',
+  areas: {
+    content: ['richtext']
+  },
+  migrations: [],
+  getLinks: (data: any) => [],
+  getFulltext: (data: any) => [data.title]
 }
 
 export const RichTextComponent: APIComponentTemplate = {
