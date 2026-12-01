@@ -12,6 +12,7 @@ services:
       MYSQL_PASS: password
       MYSQL_DATABASE: dosgatodev
       MYSQL_HOST: mysql
+      MYSQL_SKIP_SSL: 'true'
       RESET_DB_ON_STARTUP: 'false'
       JWT_SECRET: secret
     volumes:

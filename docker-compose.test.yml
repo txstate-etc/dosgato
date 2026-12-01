@@ -8,6 +8,7 @@ services:
       MYSQL_PASS: password
       MYSQL_DATABASE: dosgatotest
       MYSQL_HOST: mysql
+      MYSQL_SKIP_SSL: 'true'
       JWT_SECRET: secret
     depends_on:
       mysql:
@@ -24,6 +25,7 @@ services:
       MYSQL_PASS: password
       MYSQL_DATABASE: dosgatotest
       MYSQL_HOST: mysql
+      MYSQL_SKIP_SSL: 'true'
       JWT_SECRET: secret
       SKIP_BOOTSTRAP: 'true'
       RESET_DB_ON_STARTUP: 'true'
