@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.1.1
+
+### New `launchHosts` site filter
+
+`SiteFilter` has a new `launchHosts` field that returns sites launched on any of the given hostnames, whatever their launch path. Hostnames are normalized before matching, so `WWW.example.com` matches `www.example.com`. The filter ignores launch state, so combine it with `launchStates: [LAUNCHED]` to get only sites that are currently live.
 
 ### Fixes a dashboard bug
 

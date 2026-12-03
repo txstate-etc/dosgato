@@ -99,6 +99,9 @@ export class SiteFilter {
   @Field(type => [String], { nullable: true, description: 'Return sites that match at least one of the given URLs. The URLs may be longer than what is recorded as the site\'s launched path and it will still match.' })
   launchUrls?: string[]
 
+  @Field(type => [String], { nullable: true, description: 'Return sites launched on any of the given hostnames (e.g. "www.example.com"), regardless of launch path. Does not consider launch state; combine with launchStates to get only launched sites.' })
+  launchHosts?: string[]
+
   @Field({ nullable: true, description: 'Return sites that are currently launched (i.e. they are publicly available at a specified URL other than the editing host).', deprecationReason: 'Use launchStates: [LAUNCHED]' })
   launched?: boolean
 

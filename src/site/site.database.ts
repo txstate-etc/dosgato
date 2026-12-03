@@ -49,6 +49,9 @@ async function processFilters (filter?: SiteFilter) {
   if (filter?.names?.length) {
     where.push(`sites.name IN (${db.in(binds, filter.names)})`)
   }
+  if (filter?.launchHosts?.length) {
+    where.push(`sites.launchHost IN (${db.in(binds, filter.launchHosts.map(normalizeHost))})`)
+  }
   if (filter?.launched != null) {
     if (filter.launched) {
       where.push('sites.launchEnabled = 1')

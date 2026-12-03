@@ -43,6 +43,15 @@ describe('sites', () => {
       expect(site.url.path.indexOf('/site3/')).to.be.greaterThan(-1)
     }
   })
+  it('should retrieve sites by launchHost', async () => {
+    const { sites } = await query('{ sites(filter: {launchHosts: ["WWW.example.com"]}) { id name url { host path } } }')
+    expect(sites).to.have.length.greaterThan(0)
+    for (const site of sites) {
+      expect(site.url.host).to.equal('www.example.com')
+    }
+    const { sites: none } = await query('{ sites(filter: {launchHosts: ["nonexistent.example.com"]}) { id } }')
+    expect(none).to.have.lengthOf(0)
+  })
   it('should retrieve launched sites', async () => {
     const { sites } = await query('{ sites(filter: {launched: true}) { id name launched } }')
     for (const site of sites) {
