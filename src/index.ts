@@ -90,6 +90,27 @@ export interface DGStartOpts extends Omit<GQLStartOpts, 'resolvers'> {
    */
   userSearch?: (search: string) => Promise<DGUser[]>
   /**
+   * Provide a function to enable semantic (embedding-based) asset search. Dos Gato does not store
+   * embeddings or depend on a vector database; you index binaries however you like and this function
+   * turns a search query into matching binaries.
+   *
+   * Return up to `limit` binary checksums (the same base64url strings as Asset.checksum), best match
+   * first, each with a 0-1 score meaning roughly "confidence this is a relevant match". Scores should be
+   * comparable across queries since they are combined with name-and-meta search scores. If you cannot
+   * score, return any constant; your returned order still breaks ties.
+   *
+   * `mimes` is a hint, present when the asset filter restricts file types. It may contain wildcards
+   * like "image/*". You may use it to filter before searching or ignore it; Dos Gato applies all of its
+   * own filters afterward either way.
+   *
+   * Errors thrown here fail the query. If you want a timeout, enforce it here and throw.
+   *
+   * To discover new binaries, poll `assets(filter: { modifiedAfter })` and read `checksum` and `mime`.
+   *
+   * If this function is not provided, semantic search is disabled.
+   */
+  assetVectorSearch?: (search: string, opts: { limit: number, mimes?: string[] }) => Promise<{ checksum: string, score: number }[]>
+  /**
    * Provide a function to protect certain pages from being deleted, unpublished, moved, renamed, or having their template
    * changed. Editing and publishing are unaffected, and creating/copying/importing is possible
    * unless the path already exists.

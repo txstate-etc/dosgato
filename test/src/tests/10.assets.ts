@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import { keyby } from 'txstate-utils'
-import { query } from '../common.js'
+import { getJson, query } from '../common.js'
 
 describe('assetfolders', () => {
   let testSiteId: string
@@ -243,5 +243,60 @@ describe('assets', () => {
   it('should search for assets', async () => {
     const { assets } = await query('{ assets (filter: { search: "blank" }) { id name } }')
     expect(assets.map(a => a.name)).to.include('blankpdf')
+  })
+  it('should report that semantic asset search is available', async () => {
+    const { access } = await query('{ access { semanticAssetSearch } }')
+    expect(access.semanticAssetSearch).to.equal(true)
+  })
+  it('should not run semantic search by default', async () => {
+    const { assets } = await query('{ assets (filter: { search: "feline" }) { id name } }')
+    expect(assets).to.have.lengthOf(0)
+  })
+  it('should find assets with semantic search', async () => {
+    const { assets } = await query('{ assets (filter: { search: "feline", searchMode: SEMANTIC }) { id name } }')
+    const names = assets.map(a => a.name.toLowerCase())
+    expect(names).to.include('bobcat')
+    expect(names).to.not.include('blankpdf')
+  })
+  it('should rank semantic results by score', async () => {
+    const { assets } = await query('{ assets (filter: { search: "ranked", searchMode: SEMANTIC }) { id name } }')
+    const names = assets.map(a => a.name.toLowerCase())
+    expect(names).to.include('blankpdf')
+    expect(names[0]).to.equal('bobcat')
+  })
+  it('should apply other filters to semantic results', async () => {
+    const { assets } = await query('{ assets (filter: { search: "ranked", searchMode: SEMANTIC, mimes: ["application/pdf"] }) { id name } }')
+    expect(assets.length).to.be.greaterThan(0)
+    for (const a of assets) expect(a.name).to.equal('blankpdf')
+  })
+  it('should pass a mime hint to the vector search', async () => {
+    await query('{ assets (filter: { search: "feline", searchMode: SEMANTIC, mimes: ["image/*"], extensions: ["pdf"] }) { id } }')
+    const calls = await getJson<{ search: string, opts: { limit: number, mimes?: string[] } }[]>('/vectorSearchCalls')
+    const last = calls[calls.length - 1]
+    expect(last.search).to.equal('feline')
+    expect(last.opts.limit).to.equal(1000)
+    expect(last.opts.mimes).to.include.members(['image/*', 'application/pdf'])
+  })
+  it('should combine text and semantic results, text phrase matches first', async () => {
+    const { assets } = await query('{ assets (filter: { search: "blank", searchMode: COMBINED }) { id name } }')
+    const names = assets.map(a => a.name.toLowerCase())
+    expect(names).to.include('bobcat')
+    expect(names[0]).to.equal('blankpdf')
+  })
+  it('should return semantic results in combined mode when text finds nothing', async () => {
+    const { assets } = await query('{ assets (filter: { search: "feline", searchMode: COMBINED }) { id name } }')
+    const names = assets.map(a => a.name.toLowerCase())
+    expect(names).to.include('bobcat')
+    expect(names).to.not.include('blankpdf')
+  })
+  it('should skip semantic search in combined mode when the search is an exact asset ID', async () => {
+    const { assets: [bobcat] } = await query('{ assets (filter: { names: ["bobcat"] }) { id } }')
+    const before = (await getJson<any[]>('/vectorSearchCalls')).length
+    const { assets } = await query(`{ assets (filter: { search: "${bobcat.id}", searchMode: COMBINED }) { id } }`)
+    expect(assets.map(a => a.id)).to.include(bobcat.id)
+    expect((await getJson<any[]>('/vectorSearchCalls')).length).to.equal(before)
+  })
+  it('should fail the query when the vector search throws', async () => {
+    await expect(query('{ assets (filter: { search: "explode", searchMode: COMBINED }) { id } }')).to.be.rejected
   })
 })

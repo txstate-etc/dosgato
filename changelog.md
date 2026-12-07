@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0
+
+### Semantic asset search
+
+`AssetFilter` has a new `searchMode` field: `TEXT` (the default, unchanged name-and-meta search), `SEMANTIC`, or `COMBINED`. Semantic modes require the new `assetVectorSearch` server option, a function you provide that maps a query to scored binary checksums using whatever embedding model and vector store you like. See its doc comment for the contract. `access.semanticAssetSearch` tells the UI whether it's available.
+
+Text search results are now ranked on a 0-1 scale so they can be combined with semantic scores, and all search modes return at most 200 results.
+
 ## 2.1.1
 
 ### New `launchHosts` site filter

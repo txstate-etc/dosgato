@@ -6,7 +6,7 @@ import { nanoid } from 'nanoid'
 import { extensions as mimeExtensions, lookup } from 'mime-types'
 import { intersect, isBlank, isNotBlank, isNotNull, keyby, pick, sortby, stringify } from 'txstate-utils'
 import {
-  Asset, type AssetFilter, AssetResize, type VersionedService, AssetFolder, fileHandler, DownloadRecord,
+  Asset, type AssetFilter, AssetSearchMode, AssetResize, type VersionedService, AssetFolder, fileHandler, DownloadRecord,
   type DownloadsFilter, DownloadsResolution, type AssetFolderRow, DeleteState, processDeletedFilters,
   normalizePath, AssetServiceInternal, numerate, NameConflictError, templateRegistry, processLink,
   singleValueIndexesToIndexes, parseLinks, shiftPath, normalizeForSearch, splitWords, searchCodes,
@@ -99,6 +99,175 @@ async function convertPathsToIDPaths (pathstrings: string[], tdb: Queryable = db
   return ret
 }
 
+const VECTOR_SEARCH_LIMIT = 1000
+
+interface SearchScores {
+  /** keyed by asset internalId */
+  text: Map<number, number>
+  /** keyed by binary checksum; rank is the position returned by the vector search hook */
+  semantic: Map<string, { score: number, rank: number }>
+  /** asset internalIds that matched an exact ID or filename search, they win ties */
+  exact: Set<number>
+}
+
+/**
+ * mimes and extensions are both ways to ask for file types, so a match on either is a match
+ *
+ * wildcards are returned in their original form, e.g. "image/*"
+ */
+function resolveMimeFilter (filter: AssetFilter) {
+  const mimes = new Set<string>()
+  const wildcards: string[] = []
+  for (const m of filter.mimes ?? []) {
+    const lcMime = m.trim().toLocaleLowerCase()
+    if (lcMime.endsWith('/*')) wildcards.push(lcMime)
+    else mimes.add(lcMime)
+  }
+  // extensions are not stored, they are derived from the mime type, so convert to mime types
+  const exts = new Set((filter.extensions ?? []).map(e => e.trim().toLocaleLowerCase().replace(/^\./, '')))
+  if (exts.size) {
+    for (const [mime, mexts] of Object.entries(mimeExtensions)) {
+      if (mexts.some(e => exts.has(e))) mimes.add(mime)
+    }
+    for (const [mime, ext] of Object.entries(mimeToExtOverrides)) {
+      if (exts.has(ext)) mimes.add(mime)
+    }
+  }
+  return { mimes, wildcards }
+}
+
+/**
+ * Look for a perfect match on asset ID or filename with extension. Matches score 1.
+ */
+async function exactSearch (search: string) {
+  const scores = new Map<number, number>()
+  // if the search query only contains a number, assume they are searching for an asset by ID
+  if (/^[0-9]+$/.test(search)) {
+    const rows = await db.getall<{ id: number }>('SELECT id FROM assets WHERE dataId = ?', [parseInt(search, 10)])
+    for (const r of rows) scores.set(r.id, 1)
+  }
+  // it's possible they are searching for a file by name with extension
+  if (/\.[a-zA-Z0-9]{2,6}$/.test(search)) {
+    const filename = search.substring(0, search.lastIndexOf('.'))
+    const mime = lookup(search.substring(search.lastIndexOf('.')))
+    if (mime) {
+      const rows = await db.getall<{ id: number }>('SELECT assets.id FROM assets JOIN binaries ON assets.shasum = binaries.shasum WHERE assets.name = ? and binaries.mime = ?', [filename, mime])
+      for (const r of rows) scores.set(r.id, 1)
+    }
+  }
+  return scores
+}
+
+/**
+ * Search asset names and the meta fields specified for full text indexing. Returns
+ * 0-1 scores keyed by asset internalId:
+ *   exact ID or filename: 1
+ *   whole phrase in name: 1
+ *   whole phrase in a meta term: 0.9
+ *   every word found literally: 0.8
+ *   sound-alike match: 0.3-0.7 by share of search codes matched
+ */
+async function textSearch (search: string, binds: any[], where: string[], joins: Map<string, string>, exact: Map<number, number>) {
+  const lcSearch = normalizeForSearch(search)
+  const words = splitWords(lcSearch)
+  const grams = words.flatMap(w => ngrams(w, 3))
+  let assetRows: { id: number, name: string, term: string | null, score: number }[] | undefined
+
+  if (grams.length) {
+    const wordlikes: string[] = []
+    const wordbinds: string[] = []
+    for (const w of words) {
+      wordlikes.push('a.name LIKE ? OR a.term LIKE ?')
+      wordbinds.push(`%${w}%`, `%${w}%`)
+    }
+    const searchbinds: any[] = []
+    const query = `
+      SELECT *
+        FROM (
+          SELECT assets.id, assets.name, assets_searchstrings.term, COUNT(*) as cnt
+          FROM assets
+          INNER JOIN assets_searchcodes on assets.id  = assets_searchcodes.assetId
+          INNER JOIN searchcodes on assets_searchcodes.codeId = searchcodes.id
+          INNER JOIN assetfolders ON assets.folderId = assetfolders.id
+          INNER JOIN pagetrees ON assetfolders.pagetreeId = pagetrees.id
+          INNER JOIN sites ON assetfolders.siteId = sites.id
+          LEFT JOIN assets_searchstrings ON assets.id = assets_searchstrings.assetId
+          ${joins.size ? Array.from(joins.values()).join('\n') : ''}
+          WHERE
+          ${where.length ? '(' + where.join(') AND (') + ')' : ''}
+          AND searchcodes.searchcode IN (${db.in(searchbinds, grams)})
+          GROUP BY assets.id
+          HAVING cnt = ${grams.length}
+        ) a
+        WHERE (${wordlikes.join(') AND (')})
+        ORDER BY a.name
+        LIMIT 1000
+    `
+    const rows = await db.getall<{ id: number, name: string, term: string | null, cnt: number }>(query, [...binds, ...searchbinds, ...wordbinds])
+    if (rows.length) assetRows = rows.map(r => ({ ...r, score: 0.8 }))
+  }
+
+  // if there are no results there, get the searchcodes of the query words and search for those
+  if (!assetRows) {
+    let wordcount = 0
+    const codelikes: string[] = []
+    const codebinds: string[] = []
+    for (const w of words) {
+      const codes = searchCodes(w)
+      if (codes.length) {
+        wordcount++
+        codelikes.push(...codes.map(c => 'searchcodes.searchcode LIKE ?'))
+        codebinds.push(...codes.map(c => `${c}%`))
+      }
+    }
+    if (codelikes.length) {
+      const query = `
+        SELECT assets.id, assets.name, assets_searchstrings.term, COUNT(*) as cnt
+        FROM assets
+        INNER JOIN assets_searchcodes on assets.id  = assets_searchcodes.assetId
+        INNER JOIN searchcodes on assets_searchcodes.codeId = searchcodes.id
+        INNER JOIN assetfolders ON assets.folderId = assetfolders.id
+        INNER JOIN pagetrees ON assetfolders.pagetreeId = pagetrees.id
+        INNER JOIN sites ON assetfolders.siteId = sites.id
+        LEFT JOIN assets_searchstrings ON assets.id = assets_searchstrings.assetId
+        ${joins.size ? Array.from(joins.values()).join('\n') : ''}
+        WHERE
+        ${where.length ? '(' + where.join(') AND (') + ')' : ''}
+        AND (${codelikes.join(') OR (')})
+        GROUP BY assets.id
+        HAVING cnt >= ${wordcount}
+        ORDER BY cnt DESC, assets.name, assets_searchstrings.term
+        LIMIT 1000
+      `
+      const rows = await db.getall<{ id: number, name: string, term: string | null, cnt: number }>(query, [...binds, ...codebinds])
+      if (rows.length) assetRows = rows.map(r => ({ ...r, score: 0.3 + 0.4 * Math.min(1, r.cnt / codelikes.length) }))
+    }
+  }
+
+  const scores = new Map<number, number>()
+  for (const r of assetRows ?? []) {
+    let score = r.score
+    if (normalizeForSearch(r.name).includes(lcSearch)) score = 1
+    else if (r.term && normalizeForSearch(r.term).includes(lcSearch)) score = Math.max(score, 0.9)
+    scores.set(r.id, score)
+  }
+  for (const [id, score] of exact) scores.set(id, score)
+  return scores
+}
+
+async function semanticSearch (vectorSearch: NonNullable<typeof templateRegistry.serverConfig.assetVectorSearch>, search: string, filter: AssetFilter) {
+  const { mimes, wildcards } = resolveMimeFilter(filter)
+  const mimeHint = [...mimes, ...wildcards]
+  const results = await vectorSearch(search, { limit: VECTOR_SEARCH_LIMIT, mimes: mimeHint.length ? mimeHint : undefined })
+  const semantic = new Map<string, { score: number, rank: number }>()
+  for (const r of results.slice(0, VECTOR_SEARCH_LIMIT)) {
+    if (semantic.has(r.checksum)) continue
+    const score = Number.isFinite(r.score) ? Math.min(1, Math.max(0, r.score)) : 0
+    semantic.set(r.checksum, { score, rank: semantic.size })
+  }
+  return semantic
+}
+
 async function processFilters (filter?: AssetFilter, tdb: Queryable = db) {
   const { binds, where, joins } = processDeletedFilters(
     filter,
@@ -108,9 +277,9 @@ async function processFilters (filter?: AssetFilter, tdb: Queryable = db) {
     ' AND (sites.deletedAt IS NOT NULL OR pagetrees.deletedAt IS NOT NULL)'
   )
 
-  let searchweights: Record<string, number> | undefined
+  let searchscores: SearchScores | undefined
 
-  if (filter == null) return { binds, joins, where, searchweights }
+  if (filter == null) return { binds, joins, where, searchscores }
 
   if (filter.internalIds?.length) {
     where.push(`assets.id IN (${db.in(binds, filter.internalIds)})`)
@@ -185,6 +354,8 @@ async function processFilters (filter?: AssetFilter, tdb: Queryable = db) {
   }
   if (filter.modifiedBefore || filter.modifiedAfter) {
     joins.set('storage', 'INNER JOIN storage ON storage.id = assets.dataId')
+    // the type condition lets MySQL range-scan the type_modified index
+    where.push('storage.type = \'asset\'')
     if (filter.modifiedBefore) {
       where.push('storage.modified < ?')
       binds.push(filter.modifiedBefore.toJSDate())
@@ -196,147 +367,49 @@ async function processFilters (filter?: AssetFilter, tdb: Queryable = db) {
   }
   if (filter.mimes?.length || filter.extensions?.length) {
     joins.set('binaries', 'INNER JOIN binaries ON assets.shasum = binaries.shasum')
-    // mimes and extensions are both ways to ask for file types, so a match on either is a match
-    const mimes = new Set<string>()
-    const wildcards: string[] = []
-    for (const m of filter.mimes ?? []) {
-      const lcMime = m.trim().toLocaleLowerCase()
-      if (lcMime.endsWith('/*')) wildcards.push(lcMime.slice(0, -1) + '%')
-      else mimes.add(lcMime)
-    }
-    // extensions are not stored, they are derived from the mime type, so convert to mime types
-    const exts = new Set((filter.extensions ?? []).map(e => e.trim().toLocaleLowerCase().replace(/^\./, '')))
-    if (exts.size) {
-      for (const [mime, mexts] of Object.entries(mimeExtensions)) {
-        if (mexts.some(e => exts.has(e))) mimes.add(mime)
-      }
-      for (const [mime, ext] of Object.entries(mimeToExtOverrides)) {
-        if (exts.has(ext)) mimes.add(mime)
-      }
-    }
+    const { mimes, wildcards } = resolveMimeFilter(filter)
     const ors = [`binaries.mime IN (${db.in(binds, ['-1', ...mimes])})`]
     for (const w of wildcards) {
       ors.push('binaries.mime LIKE ?')
-      binds.push(w)
+      binds.push(w.slice(0, -1) + '%')
     }
     where.push(ors.join(' OR '))
   }
   if (filter.search?.length) {
-    const lcSearch = normalizeForSearch(filter.search)
-    const words = splitWords(lcSearch)
-    const grams = words.flatMap(w => ngrams(w, 3))
-    let assetRows: { id: string, name: string, term: string, cnt: number }[] | undefined
+    const mode = filter.searchMode ?? AssetSearchMode.TEXT
+    const vectorSearch = templateRegistry.serverConfig.assetVectorSearch
+    if (mode !== AssetSearchMode.TEXT && !vectorSearch) throw new Error('Semantic asset search is not available on this server.')
 
-    // check asset name and the meta fields specified for full text indexing
-    if (grams.length) {
-      const wordlikes: string[] = []
-      const wordbinds: string[] = []
-      for (const w of words) {
-        wordlikes.push('a.name LIKE ? OR a.term LIKE ?')
-        wordbinds.push(`%${w}%`, `%${w}%`)
-      }
-      const searchbinds: any[] = []
-      const query = `
-        SELECT *
-          FROM (
-            SELECT assets.id, assets.name, assets_searchstrings.term, COUNT(*) as cnt
-            FROM assets
-            INNER JOIN assets_searchcodes on assets.id  = assets_searchcodes.assetId
-            INNER JOIN searchcodes on assets_searchcodes.codeId = searchcodes.id
-            INNER JOIN assetfolders ON assets.folderId = assetfolders.id
-            INNER JOIN pagetrees ON assetfolders.pagetreeId = pagetrees.id
-            INNER JOIN sites ON assetfolders.siteId = sites.id
-            LEFT JOIN assets_searchstrings ON assets.id = assets_searchstrings.assetId
-            ${joins.size ? Array.from(joins.values()).join('\n') : ''}
-            WHERE
-            ${where.length ? '(' + where.join(') AND (') + ')' : ''}
-            AND searchcodes.searchcode IN (${db.in(searchbinds, grams)})
-            GROUP BY assets.id
-            HAVING cnt = ${grams.length}
-          ) a
-          WHERE (${wordlikes.join(') AND (')})
-          ORDER BY a.name
-          LIMIT 1000
-      `
-      const rows = await db.getall<{ id: string, name: string, term: string, cnt: number }>(query, [...binds, ...searchbinds, ...wordbinds])
-      if (rows.length) assetRows = rows
+    let textScores: Map<number, number> | undefined
+    let semantic: Map<string, { score: number, rank: number }> | undefined
+    let exact = new Map<number, number>()
+    if (mode === AssetSearchMode.TEXT) {
+      exact = await exactSearch(filter.search)
+      textScores = await textSearch(filter.search, binds, where, joins, exact)
+    } else if (mode === AssetSearchMode.SEMANTIC) {
+      semantic = await semanticSearch(vectorSearch!, filter.search, filter)
+    } else {
+      // a perfect asset ID or filename match means the user knows exactly what they want, skip semantic
+      exact = await exactSearch(filter.search)
+      if (exact.size) textScores = await textSearch(filter.search, binds, where, joins, exact)
+      else [textScores, semantic] = await Promise.all([textSearch(filter.search, binds, where, joins, exact), semanticSearch(vectorSearch!, filter.search, filter)])
     }
 
-    // if there are no results there, get the searchcodes of the query words and search for those
-    if (!assetRows) {
-      let wordcount = 0
-      const codelikes: string[] = []
-      const codebinds: string[] = []
-      for (const w of words) {
-        const codes = searchCodes(w)
-        if (codes.length) {
-          wordcount++
-          codelikes.push(...codes.map(c => 'searchcodes.searchcode LIKE ?'))
-          codebinds.push(...codes.map(c => `${c}%`))
-        }
-      }
-      if (codelikes.length) {
-        const query = `
-          SELECT assets.id, assets.name, assets_searchstrings.term, COUNT(*) as cnt
-          FROM assets
-          INNER JOIN assets_searchcodes on assets.id  = assets_searchcodes.assetId
-          INNER JOIN searchcodes on assets_searchcodes.codeId = searchcodes.id
-          INNER JOIN assetfolders ON assets.folderId = assetfolders.id
-          INNER JOIN pagetrees ON assetfolders.pagetreeId = pagetrees.id
-          INNER JOIN sites ON assetfolders.siteId = sites.id
-          LEFT JOIN assets_searchstrings ON assets.id = assets_searchstrings.assetId
-          ${joins.size ? Array.from(joins.values()).join('\n') : ''}
-          WHERE
-          ${where.length ? '(' + where.join(') AND (') + ')' : ''}
-          AND (${codelikes.join(') OR (')})
-          GROUP BY assets.id
-          HAVING cnt >= ${wordcount}
-          ORDER BY cnt DESC, assets.name, assets_searchstrings.term
-          LIMIT 1000
-        `
-        const rows = await db.getall<{ id: string, name: string, term: string, cnt: number }>(query, [...binds, ...codebinds])
-        if (rows.length) assetRows = rows
-      }
-    }
-    // if the search query only contains a number, assume they are searching for an asset by ID
-    if (/^[0-9]*$/.test(filter.search)) {
-      const query = 'SELECT id, name FROM assets WHERE dataId = ?'
-      const rows = await db.getall<{ id: string, name: string }>(query, [parseInt(filter.search, 10)])
-      if (rows.length) {
-        const assetRow = { id: rows[0].id, name: rows[0].name, term: '', cnt: 150 } // giving this a lot of weight because if you search for an asset ID, you'd expect to be the top result
-        assetRows ??= []
-        assetRows.push(assetRow)
-      }
-    }
-    // it's possible they are searching for a file by name with extension
-    if (/\.[a-zA-Z0-9]{2,6}$/.test(filter.search)) {
-      const filename = filter.search.substring(0, filter.search.lastIndexOf('.'))
-      const mime = lookup(filter.search.substring(filter.search.lastIndexOf('.')))
-      if (mime) {
-        const query = 'SELECT assets.id, assets.name FROM assets JOIN binaries ON assets.shasum = binaries.shasum WHERE assets.name = ? and binaries.mime = ?'
-        const rows = await db.getall<{ id: string, name: string }>(query, [filename, mime])
-        if (rows.length) {
-          assetRows ??= []
-          assetRows.push(...rows.map(r => ({ id: r.id, name: r.name, term: '', cnt: 150 })))
-        }
-      }
-    }
-    if (assetRows) {
-      where.push(`assets.id IN (${db.in(binds, assetRows.map(r => r.id))})`)
-      // gives higher weight to results that include the full search phrase rather than the individual split up search words
-      searchweights = assetRows.reduce((acc, curr) => ({
-          ...acc,
-          [curr.id]: curr.cnt + (normalizeForSearch(curr.name).includes(lcSearch) || normalizeForSearch(curr.term).includes(lcSearch) ? 100 : 0)
-        }), {})
+    const ors: string[] = []
+    if (textScores?.size) ors.push(`assets.id IN (${db.in(binds, Array.from(textScores.keys()))})`)
+    if (semantic?.size) ors.push(`assets.shasum IN (${db.in(binds, Array.from(semantic.keys()))})`)
+    if (ors.length) {
+      where.push(ors.join(' OR '))
+      searchscores = { text: textScores ?? new Map(), semantic: semantic ?? new Map(), exact: new Set(exact.keys()) }
     } else {
       filter.noresults = true
     }
   }
-  return { binds, where, joins, searchweights }
+  return { binds, where, joins, searchscores }
 }
 
 export async function getAssets (filter?: AssetFilter, tdb: Queryable = db) {
-  const { binds, where, joins, searchweights } = await processFilters(filter, tdb)
+  const { binds, where, joins, searchscores } = await processFilters(filter, tdb)
   if (filter?.noresults) return []
   joins.set('binaries', 'INNER JOIN binaries ON assets.shasum = binaries.shasum')
   const assetrows = await tdb.getall(`
@@ -365,7 +438,15 @@ export async function getAssets (filter?: AssetFilter, tdb: Queryable = db) {
     a.resolvedPath = `/${a.pathSplit.map(id => namesById[id].name).join('/')}/${a.name as string}`
     a.resolvedPathWithoutSitename = shiftPath(a.resolvedPath)
   }
-  if (searchweights) return sortby(assets, a => searchweights[a.internalId], true, 'name')
+  if (searchscores) {
+    // noisy-OR: an asset found by both searches outranks one found by either alone
+    const scores = new Map(assets.map(a => {
+      const text = searchscores.text.get(a.internalId) ?? 0
+      const semantic = searchscores.semantic.get(a.checksum)?.score ?? 0
+      return [a.internalId, 1 - (1 - text) * (1 - semantic)]
+    }))
+    return sortby(assets, a => scores.get(a.internalId)!, true, a => searchscores.exact.has(a.internalId), true, a => searchscores.semantic.get(a.checksum)?.rank ?? Number.MAX_SAFE_INTEGER, 'name')
+  }
   return assets
 }
 
@@ -606,9 +687,7 @@ export async function createAsset (versionedService: VersionedService, userId: s
     while (
       await db.getval<number>('SELECT COUNT(*) FROM assets INNER JOIN assetfolders ON assets.folderId=assetfolders.id WHERE assets.linkId=? AND assetfolders.pagetreeId=?', [linkId, folder.pagetreeId])
     ) linkId = nanoid(10)
-    await db.insert(`
-      INSERT INTO binaries (shasum, mime, meta, bytes)
-      VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE mime=VALUES(mime)`, [args.checksum, args.mime, stringify({ width: args.width ?? undefined, height: args.height ?? undefined }), args.size])
+    await upsertBinary(db, args.checksum, args.mime, { width: args.width ?? undefined, height: args.height ?? undefined }, args.size)
     return await db.insert(`
       INSERT INTO assets (name, folderId, linkId, dataId, shasum)
       VALUES(?, ?, ?, ?, ?)`, [name, folder.id, linkId, dataId, args.checksum])
@@ -618,13 +697,29 @@ export async function createAsset (versionedService: VersionedService, userId: s
   return newAsset
 }
 
+/**
+ * Insert a binary, or update its mime if the same bytes were detected as a different type this time.
+ *
+ * A mime change bumps storage.modified on every asset using the binary so that external indexers
+ * polling with the modifiedAfter filter will notice it. Must be called inside a transaction.
+ */
+async function upsertBinary (db: Queryable, checksum: string, mime: string, meta: { width?: number, height?: number }, bytes: number) {
+  const existingMime = await db.getval<string>('SELECT mime FROM binaries WHERE shasum = ? FOR UPDATE', [checksum])
+  if (existingMime == null) {
+    await db.insert(`
+      INSERT INTO binaries (shasum, mime, meta, bytes)
+      VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE mime=VALUES(mime)`, [checksum, mime, stringify(meta), bytes])
+  } else if (existingMime !== mime) {
+    await db.update('UPDATE binaries SET mime = ? WHERE shasum = ?', [mime, checksum])
+    await db.update('UPDATE storage INNER JOIN assets ON assets.dataId = storage.id SET storage.modified = NOW() WHERE assets.shasum = ?', [checksum])
+  }
+}
+
 export async function replaceAsset (versionedService: VersionedService, userId: string, args: ReplaceAssetInput) {
   return await db.transaction(async db => {
     const data = await versionedService.get(Number(args.assetId))
     if (!data) throw new Error('Asset to be updated had no backing data.')
-    await db.insert(`
-    INSERT INTO binaries (shasum, mime, meta, bytes)
-    VALUES(?, ?, ?, ?) ON DUPLICATE KEY UPDATE mime=VALUES(mime)`, [args.checksum, args.mime, stringify(pick(args, 'width', 'height')), args.size])
+    await upsertBinary(db, args.checksum, args.mime, pick(args, 'width', 'height'), args.size)
     const newData = { ...data.data, shasum: args.checksum, uploadedFilename: args.filename }
     await versionedService.update(Number(args.assetId), newData, getIndexes(newData), { user: userId }, db)
     const modifiedBy = data.data.legacyId ? (args.modifiedBy ?? userId) : userId

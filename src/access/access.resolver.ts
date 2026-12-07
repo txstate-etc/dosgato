@@ -1,6 +1,6 @@
 import { Context } from '@txstate-mws/graphql-server'
 import { Ctx, FieldResolver, Query, Resolver } from 'type-graphql'
-import { Access, AssetService, DataService, GroupService, PageService, RoleService, SiteService, TemplateService, UserService } from '../internal.js'
+import { Access, AssetService, DataService, GroupService, PageService, RoleService, SiteService, TemplateService, templateRegistry, UserService } from '../internal.js'
 
 @Resolver(of => Access)
 export class AccessResolver {
@@ -52,6 +52,11 @@ export class AccessResolver {
   @FieldResolver(returns => Boolean, { description: 'Currently authenticated user is able to edit assets in one or more sites and should therefore see the asset management UI.' })
   viewAssetManager (@Ctx() ctx: Context) {
     return ctx.svc(AssetService).mayViewManagerUI()
+  }
+
+  @FieldResolver(returns => Boolean, { description: 'The server supports SEMANTIC and COMBINED asset search modes. The same for every user.' })
+  semanticAssetSearch () {
+    return !!templateRegistry.serverConfig.assetVectorSearch
   }
 
   @FieldResolver(returns => Boolean, { description: 'Currently authenticated user is able to edit data of one or more types and should therefore see the data management UI.' })

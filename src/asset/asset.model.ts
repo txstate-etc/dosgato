@@ -135,6 +135,16 @@ export class Asset {
   }
 }
 
+export enum AssetSearchMode {
+  TEXT = 'TEXT',
+  SEMANTIC = 'SEMANTIC',
+  COMBINED = 'COMBINED'
+}
+registerEnumType(AssetSearchMode, {
+  name: 'AssetSearchMode',
+  description: 'TEXT searches asset names and indexed metadata. SEMANTIC searches by meaning using the server\'s configured embedding search. COMBINED returns matches from either, ranked together.'
+})
+
 @InputType()
 export class AssetFilter {
   internalIds?: number[]
@@ -208,8 +218,11 @@ export class AssetFilter {
   @Field({ nullable: true, description: 'Return assets whose latest version was modified after this date.' })
   modifiedAfter?: DateTime
 
-  @Field({ nullable: true, description: 'Return assets that match the query, in order of best match. Limited to 100 results.' })
+  @Field({ nullable: true, description: 'Return assets that match the query, in order of best match. Limited to 200 results.' })
   search?: string
+
+  @Field(type => AssetSearchMode, { nullable: true, description: 'How to interpret `search`. Defaults to TEXT. SEMANTIC and COMBINED are only available when `access.semanticAssetSearch` is true.' })
+  searchMode?: AssetSearchMode
 }
 
 export enum DownloadsResolution {
